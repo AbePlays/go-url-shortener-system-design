@@ -10,9 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	ratelimit "github.com/AbePlays/go-rate-limiter-system-design/ratelimit"
 	"github.com/AbePlays/go-url-shortener-system-design/internal/api"
 	"github.com/AbePlays/go-url-shortener-system-design/internal/cache"
 	"github.com/AbePlays/go-url-shortener-system-design/internal/config"
+	"github.com/AbePlays/go-url-shortener-system-design/internal/limiter"
 	"github.com/AbePlays/go-url-shortener-system-design/internal/store"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
@@ -45,20 +47,16 @@ func main() {
 
 	urlCache := cache.New(redisClient)
 	urlStore := store.New(db, urlCache)
-	handler := api.New(urlStore, config.BaseUrl)
+	h := api.New(urlStore, config.BaseUrl)
 
-	mux := http.NewServeMux()
-	// Frontend Routes
-	mux.HandleFunc("GET /{$}", handler.IndexWebHandler)
-	mux.HandleFunc("GET /about", handler.AboutWebHandler)
-	mux.HandleFunc("GET /links", handler.LinksWebHandler)
+	ratelimit.SetTrustedProxyHops(config.TrustedProxyHops)
 
-	// BFF Routes
-	mux.HandleFunc("POST /shorten", handler.ShortenFormHandler)
+	limiters, err := limiter.New(redisClient)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	// Backend Routes
-	mux.Handle("POST /api/shorten", api.LoggingMiddleware(http.HandlerFunc(handler.ShortenHandler)))
-	mux.Handle("GET /{code}", api.LoggingMiddleware(http.HandlerFunc(handler.RedirectHandler)))
+	mux := newMux(h, limiters)
 
 	server := &http.Server{
 		Addr:    ":" + config.Port,

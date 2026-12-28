@@ -1,6 +1,6 @@
 # Go URL Shortener – System Design
 
-A production-shaped URL shortener built in Go. This project focuses on **system design maturity** — caching, persistence, failure modes, and honest trade-offs — rather than just a working demo.
+A production-shaped URL shortener built in Go. This project focuses on **system design maturity** — caching, persistence, rate limiting, failure modes, and honest trade-offs — rather than just a working demo.
 
 **Live:** https://go-url-shortener-system-design.onrender.com
 
@@ -22,6 +22,7 @@ Build a URL shortener that demonstrates real backend engineering judgment:
 - Redirect from short link to original URL
 - Click count tracking per link
 - Simple web UI for creating and browsing short links
+- Rate limit link creation and redirects per client IP
 
 ### Non-Functional
 
@@ -35,7 +36,6 @@ Build a URL shortener that demonstrates real backend engineering judgment:
 - Custom aliases
 - User accounts / authentication
 - Advanced analytics beyond click counts
-- Rate limiting (planned as a separate project)
 
 ## High-Level Architecture
 
@@ -47,7 +47,7 @@ Browser
    ▼
 Go App Server
    │
-   ├──► Redis (cache-aside)
+   ├──► Redis (cache-aside + shared rate-limit state)
    │
    └──► PostgreSQL (source of truth)
 ```
@@ -59,6 +59,7 @@ Go App Server
 - Redis sits in front of reads for hot keys, populated lazily
 - Writes always go straight to Postgres
 - The web frontend is a thin BFF layer over the same store — no separate API round-trip
+- Rate-limit state lives in Redis too, so limits hold across instances
 
 ## Design Evolution
 
@@ -109,11 +110,55 @@ Most traffic is reads. Redis sits in front of PostgreSQL using a cache-aside str
 
 A Redis failure never breaks a redirect: cache errors are logged and the request falls through to Postgres.
 
-### Stage 5 – Read Scaling (Primary + Replica) — Planned
+### Stage 5 – Rate Limiting
+
+Rate limiting is implemented by the separate library
+[`github.com/AbePlays/go-rate-limiter-system-design`](https://github.com/AbePlays/go-rate-limiter-system-design)
+(`v0.1.0`), mounted as `net/http` middleware. State is shared in Redis, so
+limits hold across multiple app instances.
+
+| Route | Policy | Default | Failure mode |
+| ----- | ------ | ------- | ------------ |
+| `POST /api/shorten` | `api` | sliding window, 100/min per IP | fail-closed |
+| `POST /shorten` (form BFF) | `api` | shared with `/api/shorten` above | fail-closed |
+| `GET /{code}` | `redirects` | token bucket, 20 burst / 5 per sec per IP | fail-open |
+| all limited routes | per-IP floor | sliding window, 600/min per IP | fail-open (policy decides) |
+
+- **Identity:** the shortener has no accounts or API keys, so every policy is
+  keyed by client IP. Redirects and link creation are limited independently but
+  share one `api` budget between the JSON API and the HTML form.
+- **Response contract:** allowed responses carry `X-RateLimit-Limit`,
+  `X-RateLimit-Remaining`, and `X-RateLimit-Reset`. Denied requests get
+  `429 Too Many Requests` with `Retry-After` and are not passed to the handler.
+- **Store outage:** Redis limiters fail closed by default (deny with `429 +
+  Retry-After`). `redirects` opts into fail-open so an outage does not take
+  redirects down; those requests pass through with
+  `X-RateLimit-Fallback: true`. The per-IP floor is fail-open so the named
+  policy's failure mode decides each request.
+- **Behind a proxy:** set `TRUSTED_PROXY_HOPS` to the number of reverse proxies
+  you control in front of the app (e.g. `1` on Render). With the default `0`,
+  `X-Forwarded-For` is ignored and requests are keyed by the TCP peer address.
+
+Configuration is environment-driven; invalid config fails startup:
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `TRUSTED_PROXY_HOPS` | `0` | Number of trusted reverse proxies in front of the app. `0` ignores `X-Forwarded-For`; `1` reads the client IP from the right-hand end of the header. Never set higher than the proxies you control. |
+| `POLICY_<name>_ALGO` | per policy | `fixed_window`, `sliding_window`, or `token_bucket`. Setting this for a new name creates a custom policy; its other fields are then required. |
+| `POLICY_<name>_LIMIT` | per policy | Window policies only: requests per window (`>= 1`). |
+| `POLICY_<name>_WINDOW` | per policy | Window policies only: Go duration (`1m`, `30s`) or whole seconds (`60`), at least `1s`. |
+| `POLICY_<name>_CAPACITY` | per policy | Bucket policies only: burst capacity (`>= 1`). |
+| `POLICY_<name>_REFILL_PER_SEC` | per policy | Bucket policies only: tokens refilled per second (`> 0`). |
+| `POLICY_<name>_FAIL_CLOSED` | per policy | `true` denies on Redis errors; `false` allows with log + `X-RateLimit-Fallback: true`. Defaults: `redirects` false, `api` true. |
+
+Examples: `POLICY_API_LIMIT=20 POLICY_API_WINDOW=30s`,
+`POLICY_REDIRECTS_FAIL_CLOSED=true`, `TRUSTED_PROXY_HOPS=1`.
+
+### Stage 6 – Read Scaling (Primary + Replica) — Planned
 
 Designed, not implemented. All writes would go to the primary; redirects would prefer a read replica, with the application aware of replication lag. Deliberately deferred: real Postgres streaming replication is a meaningfully different scope of work from anything else in this project, and the learning goal (application-level read/write routing) doesn't require it to be built by hand to be understood.
 
-### Stage 6 – Future Scaling (Design Only)
+### Stage 7 – Future Scaling (Design Only)
 
 - Sharding by short-code prefix
 - Redis Cluster
@@ -141,7 +186,8 @@ Designed, not implemented. All writes would go to the primary; redirects would p
 
 | Failure     | Behavior                                      |
 | ----------- | ---------------------------------------------- |
-| Redis down  | Falls back to Postgres; logged, not fatal       |
+| Redis down (cache) | Falls back to Postgres; logged, not fatal |
+| Redis down (rate limiter) | Per policy: `api` fails closed (`429` + `Retry-After`), `redirects` fails open (`X-RateLimit-Fallback: true`) |
 | Postgres down | Requests fail; no silent fallback              |
 
 ## API Design
@@ -167,6 +213,17 @@ GET /{code}
 → 302 redirect to the original URL
 ```
 
+**Rate limit headers** are set on every limited route:
+
+```
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 99
+X-RateLimit-Reset: 1766950000
+```
+
+Denied requests return `429 Too Many Requests` with `Retry-After`. During a
+Redis outage, fail-open admissions also include `X-RateLimit-Fallback: true`.
+
 ## Frontend
 
 Server-rendered with Go's `html/template`, no JavaScript. The form on `/` posts to `POST /shorten`, which acts as a small BFF — it calls the same store the JSON API uses, then re-renders the page with the result, rather than round-tripping through the API itself.
@@ -185,9 +242,10 @@ Server-rendered with Go's `html/template`, no JavaScript. The form on `/` posts 
 | Redis cache                | Implemented    |
 | Click analytics            | Implemented    |
 | Frontend (server-rendered) | Implemented    |
+| Rate limiting (Redis)      | Implemented    |
 | Primary + Read Replica     | Planned        |
 | Sharding / Multi-region    | Designed only  |
-| Auth / Rate limiting       | Future projects |
+| Auth                       | Future project |
 
 ## Tech Stack
 
@@ -210,6 +268,10 @@ make migrate-up       # applies the schema
 ```
 
 The app is available at `http://localhost:8080`.
+
+Deploying behind a proxy (e.g. Render): set `TRUSTED_PROXY_HOPS=1` so rate
+limits key on the real client IP. Policy limits are optional `POLICY_*`
+overrides; see the rate-limiting section above.
 
 See the `Makefile` for the full set of available commands (tests, formatting, linting, Docker, migrations).
 
