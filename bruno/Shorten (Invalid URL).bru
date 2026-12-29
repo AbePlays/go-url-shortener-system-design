@@ -1,0 +1,22 @@
+meta {
+  name: Shorten (Invalid URL)
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/shorten
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "url": "not-a-url"
+  }
+}
+
+script:post-response {
+  expect(res.getStatus()).to.equal(400);
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+}

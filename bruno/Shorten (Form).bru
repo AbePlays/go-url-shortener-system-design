@@ -1,0 +1,32 @@
+meta {
+  name: Shorten (Form)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/shorten
+  body: formUrlEncoded
+  auth: none
+}
+
+headers {
+  Content-Type: application/x-www-form-urlencoded
+}
+
+body:form-urlencoded {
+  url: https://example.com/very/long/path
+}
+
+docs {
+  HTML form BFF route. Shares the "api" rate-limit budget with
+  POST /api/shorten. A 429 response means the per-IP budget was exceeded.
+}
+
+script:post-response {
+  expect([200, 429]).to.include(res.getStatus());
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+  if (res.getStatus() === 429) {
+    expect(res.getHeader("Retry-After")).to.be.a("string");
+  }
+}

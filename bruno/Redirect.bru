@@ -1,0 +1,28 @@
+meta {
+  name: Redirect
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/{{shortCode}}
+  body: none
+  auth: none
+}
+
+docs {
+  Redirects the short code captured by "Shorten (API)". Run that request
+  first (or set the runtime variable shortCode manually).
+}
+
+script:pre-request {
+  req.setMaxRedirects(0);
+}
+
+script:post-response {
+  expect(res.getStatus()).to.equal(302);
+  expect(res.getHeader("Location")).to.be.a("string");
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+  expect(res.getHeader("X-RateLimit-Remaining")).to.be.a("string");
+  expect(res.getHeader("X-RateLimit-Reset")).to.be.a("string");
+}

@@ -1,0 +1,29 @@
+meta {
+  name: Shorten (API)
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/shorten
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "url": "https://example.com/very/long/path"
+  }
+}
+
+script:post-response {
+  expect(res.getStatus()).to.equal(200);
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+  expect(res.getHeader("X-RateLimit-Remaining")).to.be.a("string");
+  expect(res.getHeader("X-RateLimit-Reset")).to.be.a("string");
+
+  const body = res.getBody();
+  expect(body.shortCode).to.be.a("string");
+  expect(body.url).to.include(body.shortCode);
+  bru.setVar("shortCode", body.shortCode);
+}

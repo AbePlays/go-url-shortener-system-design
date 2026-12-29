@@ -1,0 +1,22 @@
+meta {
+  name: Redirect (Unknown Code)
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/thisCodeDoesNotExist
+  body: none
+  auth: none
+}
+
+docs {
+  The handler renders the HTML 404 page (with HTTP 200) and still sets
+  the rate-limit headers from the "redirects" policy.
+}
+
+script:post-response {
+  expect(res.getStatus()).to.equal(200);
+  expect(res.getBody()).to.include("404");
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+}

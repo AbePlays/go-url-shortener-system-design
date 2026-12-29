@@ -1,0 +1,29 @@
+meta {
+  name: Rate Limit Burst (Redirects)
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/rate-limit-probe
+  body: none
+  auth: none
+}
+
+docs {
+  "redirects" defaults to a token bucket of 20 burst / 5 per second per IP,
+  plus a 600/min per-IP floor. A single Send will normally succeed; to see
+  a 429, run this request from the Collection Runner with 30+ iterations
+  (or send it in a tight loop). A 429 must include Retry-After.
+}
+
+script:post-response {
+  const status = res.getStatus();
+  expect(status).to.equal(200);
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+  if (res.getHeader("X-RateLimit-Fallback") === "true") {
+    // Allowed during a Redis outage (fail-open policy).
+    return;
+  }
+  expect(res.getHeader("X-RateLimit-Remaining")).to.be.a("string");
+}

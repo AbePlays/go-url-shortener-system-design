@@ -1,0 +1,34 @@
+meta {
+  name: Rate Limit Burst (API)
+  type: http
+  seq: 8
+}
+
+post {
+  url: {{baseUrl}}/api/shorten
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "url": "https://example.com"
+  }
+}
+
+docs {
+  WARNING: each allowed call creates a real short link in the database.
+  "api" defaults to 100/min per IP and fails closed. To safely see a 429
+  locally, start the app with POLICY_API_LIMIT=5 (or lower it in Render
+  temporarily), then use the Collection Runner for 6+ iterations.
+}
+
+script:post-response {
+  const status = res.getStatus();
+  expect([200, 429]).to.include(status);
+  expect(res.getHeader("X-RateLimit-Limit")).to.be.a("string");
+  if (status === 429) {
+    expect(res.getHeader("Retry-After")).to.be.a("string");
+    expect(res.getHeader("X-RateLimit-Fallback")).to.equal(undefined);
+  }
+}
